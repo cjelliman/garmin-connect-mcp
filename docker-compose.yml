@@ -1,0 +1,64 @@
+services:
+  garmin-connect-mcp:
+    build:
+      context: .
+      target: runtime
+    image: ghcr.io/cjelliman/garmin-connect-mcp:latest
+    container_name: garmin-connect-mcp
+    restart: unless-stopped
+
+    # Bind strictly to loopback; terminate TLS with a reverse proxy (Caddy/nginx/Traefik) if exposed remotely.
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    env_file:
+      - path: .env
+        required: false
+
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8080"
+      TOKEN_STORE_DIR: /var/lib/garmin-mcp
+
+    # Container runtime hardening
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: "1.0"
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+    volumes:
+      - garmin_token_store:/var/lib/garmin-mcp
+
+    # Optional production Docker Secrets (uncomment and create files in ./secrets/ with chmod 0600):
+    # secrets:
+    #   - mcp_auth_tokens
+    #   - garmin_personal_api_key
+    #   - garmin_client_secret
+    #   - token_encryption_key
+    # environment:
+    #   MCP_AUTH_TOKENS_FILE: /run/secrets/mcp_auth_tokens
+    #   GARMIN_PERSONAL_API_KEY_FILE: /run/secrets/garmin_personal_api_key
+    #   GARMIN_CLIENT_SECRET_FILE: /run/secrets/garmin_client_secret
+    #   TOKEN_ENCRYPTION_KEY_FILE: /run/secrets/token_encryption_key
+
+volumes:
+  garmin_token_store:
+
+# secrets:
+#   mcp_auth_tokens:
+#     file: ./secrets/mcp_auth_tokens
+#   garmin_personal_api_key:
+#     file: ./secrets/garmin_personal_api_key
+#   garmin_client_secret:
+#     file: ./secrets/garmin_client_secret
+#   token_encryption_key:
+#     file: ./secrets/token_encryption_key
