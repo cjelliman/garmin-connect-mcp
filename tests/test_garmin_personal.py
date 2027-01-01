@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import time
 from pathlib import Path
 
 import httpx
@@ -12,12 +15,24 @@ from garmin_mcp.garmin_personal import GarminApiError, GarminPersonalClient
 from garmin_mcp.security import EncryptedTokenStore
 
 
+def _make_fake_jwt(exp_offset_seconds: int = 86400) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+    payload_bytes = json.dumps({"sub": "user-1", "exp": int(time.time()) + exp_offset_seconds}).encode("utf-8")
+    body = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+    return f"{hdr}.{body}.fakesig"
+
+
 @respx.mock
-async def test_personal_client_exchanges_api_key_and_caches_token(tmp_path: Path) -> None:
+async def test_personal_client_exchanges_api_key_text_plain_jwt_and_caches(tmp_path: Path) -> None:
+    fake_jwt = _make_fake_jwt(86400)
     token_route = respx.post(
         "https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token"
     ).mock(
-        return_value=httpx.Response(200, json={"access_token": "personal-jwt-1", "expires_in": 86400})
+        return_value=httpx.Response(
+            200,
+            text=fake_jwt,
+            headers={"content-type": "text/plain;charset=UTF-8"},
+        )
     )
     sleep_route = respx.get(
         "https://personal.connectapi.garmin.com/sleep-service/sleep/dailySleep",
@@ -32,8 +47,10 @@ async def test_personal_client_exchanges_api_key_and_caches_token(tmp_path: Path
         assert res1["sleepScore"] == 84
         assert res2["sleepScore"] == 84
         assert token_route.call_count == 1
-        assert token_route.calls[0].request.headers["authorization"] == "ApiKey my-official-personal-key"
-        assert sleep_route.calls[0].request.headers["authorization"] == "Bearer personal-jwt-1"
+        req_headers = token_route.calls[0].request.headers
+        assert req_headers["authorization"] == "ApiKey my-official-personal-key"
+        assert "text/plain" in req_headers["accept"]
+        assert sleep_route.calls[0].request.headers["authorization"] == f"Bearer {fake_jwt}"
     finally:
         await client.aclose()
 

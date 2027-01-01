@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import time
 from typing import Any
@@ -45,7 +47,7 @@ class GarminPersonalClient:
         token_store: EncryptedTokenStore | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        self._api_key = api_key
+        self._api_key = api_key.strip().strip('"').strip("'")
         self._base_url = validate_official_garmin_url(base_url)
         self._token_store = token_store
         self._owns_client = http_client is None
@@ -54,7 +56,7 @@ class GarminPersonalClient:
             timeout=httpx.Timeout(timeout_seconds),
             follow_redirects=False,  # Prevent Authorization header leakage on redirects
             verify=True,
-            headers={"Accept": "application/json", "User-Agent": "garmin-connect-mcp/1.0"},
+            headers={"Accept": "application/json, text/plain;q=0.9, */*;q=0.8", "User-Agent": "garmin-connect-mcp/1.0"},
         )
         self._token_lock = asyncio.Lock()
         self._access_token: str | None = None
@@ -97,6 +99,64 @@ class GarminPersonalClient:
     def has_valid_token(self) -> bool:
         return bool(self._access_token and time.time() < self._token_expires_at - _TOKEN_REFRESH_MARGIN_SECONDS)
 
+    @staticmethod
+    def _extract_jwt_expiry(token: str) -> float | None:
+        """Best-effort extraction of 'exp' claim from a JWT payload without mutating verification trust."""
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        try:
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            exp = claims.get("exp")
+            if isinstance(exp, (int, float)) and exp > time.time():
+                return float(exp)
+        except Exception:
+            return None
+        return None
+
+    @classmethod
+    def _parse_token_response(cls, response: httpx.Response) -> tuple[str, float]:
+        """Parse Garmin Personal API token response (text/plain raw JWT or JSON object)."""
+        content_type = response.headers.get("content-type", "").lower()
+        raw_text = response.text.strip()
+        if not raw_text:
+            raise GarminApiError(502, "Garmin Personal API returned an empty token response.")
+
+        token: str | None = None
+        expires_at: float | None = None
+
+        if "json" in content_type or raw_text.startswith("{"):
+            try:
+                payload = json.loads(raw_text)
+                if isinstance(payload, dict):
+                    val = (
+                        payload.get("access_token")
+                        or payload.get("accessToken")
+                        or payload.get("token")
+                    )
+                    if isinstance(val, str) and val.strip():
+                        token = val.strip()
+                    expires_in = payload.get("expires_in") or payload.get("expiresIn")
+                    if isinstance(expires_in, (int, float)) and expires_in > 0:
+                        expires_at = time.time() + float(expires_in)
+            except json.JSONDecodeError:
+                pass
+
+        # Official Garmin Personal API returns the raw JWT string as text/plain
+        if token is None:
+            candidate = raw_text.strip('"').strip("'").strip()
+            if candidate and not candidate.startswith("{"):
+                token = candidate
+
+        if not token:
+            raise GarminApiError(502, "Garmin Personal API returned an unexpected token payload.")
+
+        if expires_at is None:
+            expires_at = cls._extract_jwt_expiry(token) or (time.time() + _DEFAULT_TOKEN_TTL_SECONDS)
+
+        return token, expires_at
+
     async def _ensure_token(self, force_refresh: bool = False) -> str:
         """Exchange Personal API key for a 24h Bearer token using single-flight locking."""
         if not force_refresh and self.has_valid_token and self._access_token:
@@ -108,7 +168,10 @@ class GarminPersonalClient:
 
             response = await self._client.post(
                 _TOKEN_EXCHANGE_PATH,
-                headers={"Authorization": f"ApiKey {self._api_key}"},
+                headers={
+                    "Authorization": f"ApiKey {self._api_key}",
+                    "Accept": "text/plain, application/json;q=0.9, */*;q=0.8",
+                },
             )
             if response.status_code >= 400:
                 raise GarminApiError(
@@ -117,16 +180,12 @@ class GarminPersonalClient:
                     "Verify your GARMIN_PERSONAL_API_KEY is active and valid.",
                 )
 
-            payload = response.json()
-            token = payload.get("access_token") or payload.get("accessToken") or payload.get("token")
-            if not isinstance(token, str) or not token:
-                raise GarminApiError(502, "Garmin Personal API returned an unexpected token payload.")
-
-            expires_in = payload.get("expires_in") or payload.get("expiresIn") or _DEFAULT_TOKEN_TTL_SECONDS
+            token, expires_at = self._parse_token_response(response)
             self._access_token = token
-            self._token_expires_at = time.time() + float(expires_in)
+            self._token_expires_at = expires_at
             self._persist_token()
-            logger.info("Obtained fresh Garmin Personal API bearer token (ttl=%ss).", int(expires_in))
+            ttl = max(0, int(expires_at - time.time()))
+            logger.info("Obtained fresh Garmin Personal API bearer token (ttl=%ss).", ttl)
             return token
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "garmin-connect-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Security-hardened MCP server wrapping the official Garmin Connect Personal and Developer Program APIs."
 readme = "README.md"
 requires-python = ">=3.11"
